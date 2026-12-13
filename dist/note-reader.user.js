@@ -69,7 +69,7 @@ const NoteExtract = (() => {
 
 // 文庫本風のページめくりリーダー（縦書き/横書き）
 (() => {
-  const DEFAULTS = { font: 'serif', size: 17, line: 1.8, width: 40, theme: 'sepia', vertical: true };
+  const DEFAULTS = { font: 'serif', size: 17, line: 1.8, width: 40, theme: 'sepia', vertical: true, spread: true };
   const FONTS = {
     serif: '"Hiragino Mincho ProN","Noto Serif JP","Yu Mincho",serif',
     sans: '"Hiragino Sans","Noto Sans JP",sans-serif',
@@ -92,13 +92,17 @@ const NoteExtract = (() => {
     size: '<path d="M4 19l5-14 5 14M6 14h6M16 19l3-8 3 8"/>',
     line: '<path d="M4 6h16M4 12h16M4 18h16"/>',
     width: '<path d="M4 12h16M7 9l-3 3 3 3M17 9l3 3-3 3"/>',
+    spread: '<rect x="3" y="5" width="8" height="14" rx="1"/><rect x="13" y="5" width="8" height="14" rx="1"/>',
+    single: '<rect x="7" y="5" width="10" height="14" rx="1"/>',
+    left: '<path d="M15 5l-7 7 7 7"/>',
+    right: '<path d="M9 5l7 7-7 7"/>',
   };
   const svg = n => `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICON[n]}</svg>`;
 
   const load = () => { try { return { ...DEFAULTS, ...JSON.parse(GM_getValue('settings', '{}')) }; } catch { return { ...DEFAULTS }; } };
   const save = () => GM_setValue('settings', JSON.stringify(s));
-  let s = load(), root, style, view, flow, pageEl, panelEl;
-  let idx = 0, total = 1, pageW = 0, frac = 0, key = '', ro = false;
+  let s = load(), gutter, root, style, view, flow, pageEl, panelEl;
+  let idx = 0, total = 1, pageW = 0, per = 1, btnL, btnR, frac = 0, key = '', ro = false;
 
   const css = () => {
     const [outer, paper, fg] = THEMES[s.theme];
@@ -120,8 +124,10 @@ const NoteExtract = (() => {
 #nr-flow blockquote{margin:0;padding:0 1em;opacity:.8}
 #nr-flow pre{white-space:pre-wrap;margin:0;font-size:.9em}
 #nr-flow hr{border:0;margin:0}
+#nr-gutter{position:absolute;top:0;bottom:0;left:50%;width:48px;margin-left:-24px;pointer-events:none;background:linear-gradient(90deg,transparent,#0000001c 50%,transparent)}
 #nr-page{position:absolute;left:0;right:0;bottom:${PAD / 2}px;text-align:center;font:12px/1 sans-serif;opacity:.5}
 .nr-btn{position:fixed;top:12px;z-index:100000;width:36px;height:36px;display:flex;align-items:center;justify-content:center;border:0;border-radius:50%;background:transparent;color:${fg};opacity:.45;cursor:pointer;padding:0}
+.nr-btn.nav{top:50%;margin-top:-18px;width:44px;height:44px;opacity:.5}
 .nr-btn:hover,.nr-btn.on{opacity:1;background:#8883}
 #nr-panel{position:fixed;top:56px;right:12px;z-index:100000;padding:10px;border-radius:10px;background:${paper};color:${fg};box-shadow:0 4px 20px #0005;display:none;font:14px sans-serif}
 #nr-panel.open{display:block}
@@ -146,7 +152,9 @@ const NoteExtract = (() => {
       H = Math.max(lh, Math.floor((vh - 2 * PAD - FOOT - 24) / lh) * lh);
     }
     pageW = W;
-    view.style.cssText = `width:${W}px;height:${H}px`;
+    per = s.spread && vw >= 2 * W + 2 * PAD + 160 ? 2 : 1;
+    view.style.cssText = `width:${W * per}px;height:${H}px;` + (s.vertical ? 'writing-mode:vertical-rl;' : '');
+    gutter.style.display = per === 2 ? 'block' : 'none';
     flow.className = s.vertical ? 'v' : 'h';
     flow.style.cssText = `line-height:${lh}px;width:${W}px;height:${H}px;` + (s.vertical ? '' : `column-width:${W}px;`);
     // 見出し・空き・図版は行送りの倍数に揃えてページ境界をずらさない
@@ -163,20 +171,29 @@ const NoteExtract = (() => {
 
   function paginate() {
     layout();
-    total = Math.max(1, Math.round(view.scrollWidth / pageW));
-    idx = Math.min(total - 1, Math.max(0, Math.round(frac * total - 0.0001)));
+    total = Math.max(1, Math.ceil(view.scrollWidth / pageW - 0.01));
+    idx = Math.floor(Math.min(total - 1, Math.max(0, Math.round(frac * total - 0.0001))) / per) * per;
     show();
   }
 
   function show() {
     view.scrollLeft = (s.vertical ? -1 : 1) * idx * pageW;
-    pageEl.textContent = `${idx + 1} / ${total}`;
+    const last = Math.min(idx + per, total);
+    pageEl.textContent = per === 2 && last > idx + 1 ? `${idx + 1}-${last} / ${total}` : `${idx + 1} / ${total}`;
+    const atStart = idx === 0, atEnd = idx + per >= total;
+    // 縦書き: 左=次 / 横書き: 左=前
+    btnL.style.visibility = (s.vertical ? atEnd : atStart) ? 'hidden' : 'visible';
+    btnR.style.visibility = (s.vertical ? atStart : atEnd) ? 'hidden' : 'visible';
     frac = total > 1 ? idx / total : 0;
     GM_setValue('pos:' + key, frac);
   }
 
-  const go = d => { const n = Math.min(total - 1, Math.max(0, idx + d)); if (n !== idx) { idx = n; show(); } };
-  // 縦書きは右→左へ読み進める
+  const go = d => {
+    const max = Math.floor((total - 1) / per) * per;
+    const n = Math.min(max, Math.max(0, idx + d * per));
+    if (n !== idx) { idx = n; show(); }
+  };
+  // 縦書きは右→左へ読み進める（左ボタン=次、右ボタン=前）
   const next = () => go(1), prev = () => go(-1);
 
   function btn(cls, icon, title, onclick, extra = {}) {
@@ -206,6 +223,7 @@ const NoteExtract = (() => {
       group('font', [['serif', '明', '明朝'], ['sans', 'ゴ', 'ゴシック'], ['mono', 'M', '等幅']]),
       group('theme', Object.entries(THEMES).map(([k, [, paper]]) => [k, `<span style="display:inline-block;width:16px;height:16px;border-radius:50%;background:${paper};border:1px solid #888"></span>`, k])),
       group('vertical', [[true, svg('vert'), '縦書き'], [false, svg('horiz'), '横書き']]),
+      group('spread', [[true, svg('spread'), '見開き'], [false, svg('single'), '1ページ']]),
       slider('size', 'size', 12, 30, 1),
       slider('line', 'line', 1.3, 2.6, 0.1),
       slider('width', 'width', 20, 60, 1),
@@ -238,12 +256,15 @@ const NoteExtract = (() => {
     flow.append(h, by, body);
     view.append(flow);
     pageEl = document.createElement('div'); pageEl.id = 'nr-page';
-    paper.append(view, pageEl);
+    gutter = document.createElement('div'); gutter.id = 'nr-gutter';
+    paper.append(view, gutter, pageEl);
 
     panelEl = buildPanel();
     const close = btn('nr-btn', svg('close'), '閉じる', closeReader); close.style.left = '12px';
     const gear = btn('nr-btn', svg('gear'), '設定', () => { panelEl.classList.toggle('open'); gear.classList.toggle('on'); }); gear.style.right = '12px';
-    root.append(paper, close, gear, panelEl);
+    const mk = (side, icon, title) => { const b = btn('nr-btn nav', svg(icon), title, () => (side === 'left') === s.vertical ? next() : prev()); b.style[side] = '12px'; return b; };
+    btnL = mk('left', 'left', '左のページへ'); btnR = mk('right', 'right', '右のページへ');
+    root.append(paper, close, gear, btnL, btnR, panelEl);
     document.body.append(root);
     document.documentElement.style.overflow = 'hidden';
     style.textContent = css();
